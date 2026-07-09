@@ -63,8 +63,11 @@ def train(
     max_num: int,
     n_train: int,
     n_eval: int,
-) -> float:
+) -> dict:
     """GRPO-train the model; save the merged result to the volume.
+
+    Returns the final train solve rate plus the per-batch reward series
+    (the report charts it).
 
     The loop GRPOTrainer runs for us: generate `num_generations` attempts per
     puzzle, score each with the reward below, reinforce the attempts that beat
@@ -129,10 +132,12 @@ def train(
     # THE REWARD — the only teaching signal. Binary on purpose: partial credit
     # for "close" invites reward hacking (safe average guesses); the
     # uses-each-number-once check stops the model from just emitting the target.
-    stats = {"batches": 0, "correct": 0, "total": 0}
+    stats = {"batches": 0, "correct": 0, "total": 0, "len_sum": 0}
+    reward_log: list[dict] = []  # per-batch series for the HTML report
 
     def accuracy_reward(completions, numbers, target, **kwargs) -> list[float]:
         rewards = []
+        batch_correct = 0
         for c, nums, tgt in zip(completions, numbers, target):
             text = (
                 (c[-1].get("content", "") if c else "")
@@ -143,7 +148,17 @@ def train(
             rewards.append(1.0 if ok else 0.0)
             stats["total"] += 1
             stats["correct"] += int(ok)
+            stats["len_sum"] += len(tokenizer(text).input_ids)
+            batch_correct += int(ok)
         stats["batches"] += 1
+        reward_log.append(
+            {
+                "batch": stats["batches"],
+                "solve_rate": round(stats["correct"] / stats["total"] * 100, 2),
+                "batch_rate": round(batch_correct / len(completions) * 100, 2),
+                "mean_len": round(stats["len_sum"] / stats["total"], 1),
+            }
+        )
         if stats["batches"] % 5 == 0:
             log.info(
                 f"[reward] batch {stats['batches']}: "
@@ -196,7 +211,7 @@ def train(
     log.info(
         f"Training complete. Train solve rate: {solve_rate:.1f}%. Saved to {MODEL_DIR}"
     )
-    return solve_rate
+    return {"solve_rate": solve_rate, "reward_log": reward_log}
 
 
 @app.function(gpu="T4", volumes={VOL_PATH: vol}, timeout=60 * 60)
@@ -257,7 +272,10 @@ def evaluate(
     ft_out = generate_all(MODEL_DIR)
 
     comparisons = []
+    base_len = ft_len = 0
     for row, b, f in zip(eval_rows, base_out, ft_out):
+        base_len += len(tokenizer(b).input_ids)
+        ft_len += len(tokenizer(f).input_ids)
         comparisons.append(
             {
                 "question": row["question"],
@@ -265,6 +283,8 @@ def evaluate(
                 "grpo_answer": extract_answer(f),
                 "base_ok": is_correct(b, row["numbers"], row["target"]),
                 "grpo_ok": is_correct(f, row["numbers"], row["target"]),
+                "base_out": b[:400],
+                "grpo_out": f[:400],
             }
         )
 
@@ -281,6 +301,8 @@ def evaluate(
         "base_solve_rate": round(base_rate, 1),
         "grpo_solve_rate": round(ft_rate, 1),
         "improvement": round(ft_rate - base_rate, 1),
+        "base_mean_tokens": round(base_len / total, 1),
+        "grpo_mean_tokens": round(ft_len / total, 1),
         "num_problems": total,
         "buckets": buckets,
         # a representative mix, not just wins
@@ -311,7 +333,7 @@ def main(
     lora_alpha: int = 32,
 ):
     """Pipeline: GRPO-train on generated puzzles, then eval base vs trained."""
-    train_rate = train.remote(
+    train_res = train.remote(
         model_name,
         method,
         epochs,
@@ -339,7 +361,7 @@ def main(
 
     b = metrics["buckets"]
     print(f"\n=== GRPO Countdown — {model_name} ===")
-    print(f"train solve rate (during RL): {train_rate:.1f}%")
+    print(f"train solve rate (during RL): {train_res['solve_rate']:.1f}%")
     print(
         f"held-out ({metrics['num_problems']} puzzles): "
         f"base {metrics['base_solve_rate']}% -> GRPO {metrics['grpo_solve_rate']}% "
@@ -357,4 +379,83 @@ def main(
             f"    base [{mark(c['base_ok'])}] {c['base_answer']}   "
             f"grpo [{mark(c['grpo_ok'])}] {c['grpo_answer']}"
         )
-    print("\nServe it: modal deploy serve.py")
+
+    # HTML report (runs locally — report.py is not shipped to the image)
+    import os
+
+    from report import (
+        bar_chart,
+        cards,
+        line_chart,
+        stat_grid,
+        wrap_report,
+        write_report,
+    )
+
+    body = stat_grid(
+        [
+            {"label": "Base solve rate", "value": f"{metrics['base_solve_rate']}%"},
+            {
+                "label": "GRPO solve rate",
+                "value": f"{metrics['grpo_solve_rate']}%",
+                "delta": f"{metrics['improvement']:+.1f}pp vs base",
+                "good": metrics["improvement"] >= 0,
+            },
+            {
+                "label": "Train solve rate (RL)",
+                "value": f"{train_res['solve_rate']:.1f}%",
+            },
+            {"label": "Held-out puzzles", "value": metrics["num_problems"]},
+            {
+                "label": "Mean response tokens",
+                "value": f"{metrics['base_mean_tokens']:.0f} → {metrics['grpo_mean_tokens']:.0f}",
+            },
+        ]
+    )
+    body += line_chart(
+        "Solve rate during training",
+        train_res["reward_log"],
+        "batch",
+        [
+            {"key": "solve_rate", "name": "Running avg", "cls": "s1"},
+            {"key": "batch_rate", "name": "Per batch", "cls": "dim"},
+        ],
+        y_max=100,
+        suffix="%",
+        x_label="reward batch",
+    )
+    body += line_chart(
+        "Mean response length (tokens)",
+        train_res["reward_log"],
+        "batch",
+        [{"key": "mean_len", "name": "tokens", "cls": "s1"}],
+        x_label="reward batch",
+    )
+    body += bar_chart(
+        "Held-out outcome buckets",
+        ["GRPO fixed it", "Both solved", "Both failed", "GRPO regressed"],
+        [b["fixed"], b["both_ok"], b["both_bad"], b["regressed"]],
+    )
+    body += "<h2>Example puzzles (base vs GRPO)</h2>" + cards(
+        [
+            {
+                "title": c["question"],
+                "pairs": [
+                    (f"Base — answer: {c['base_answer']}", c["base_ok"], c["base_out"]),
+                    (f"GRPO — answer: {c['grpo_answer']}", c["grpo_ok"], c["grpo_out"]),
+                ],
+            }
+            for c in metrics["examples"]
+        ]
+    )
+    path = write_report(
+        "report_countdown.html",
+        wrap_report(
+            "GRPO Countdown",
+            f"{model_name} · base vs GRPO on "
+            f"{metrics['num_problems']} held-out puzzles",
+            body,
+        ),
+    )
+    print(f"\nreport: {os.path.abspath(path)}")
+    print("Serve it: modal deploy serve.py")

@@ -123,7 +123,13 @@ def filter_learnable(
         log.info(
             f"Reusing cached filter result: {cache} ({len(data['train'])} learnable)"
         )
-        return {"path": str(cache), "kept": len(data["train"]), "cached": True}
+        return {
+            "path": str(cache),
+            "kept": len(data["train"]),
+            "impossible": data.get("impossible", 0),
+            "trivial": data.get("trivial", 0),
+            "cached": True,
+        }
 
     mbpp = load_dataset("google-research-datasets/mbpp", "full")
     rows = prepare_rows(
@@ -200,13 +206,28 @@ def filter_learnable(
         )
 
     cache.parent.mkdir(parents=True, exist_ok=True)
-    cache.write_text(json.dumps({"train": kept, "eval": eval_rows}))
+    cache.write_text(
+        json.dumps(
+            {
+                "train": kept,
+                "eval": eval_rows,
+                "impossible": n_impossible,
+                "trivial": n_trivial,
+            }
+        )
+    )
     vol.commit()
     log.info(
         f"Filter complete: kept {len(kept)} learnable "
         f"(dropped {n_impossible} impossible, {n_trivial} trivial) -> {cache}"
     )
-    return {"path": str(cache), "kept": len(kept), "cached": False}
+    return {
+        "path": str(cache),
+        "kept": len(kept),
+        "impossible": n_impossible,
+        "trivial": n_trivial,
+        "cached": False,
+    }
 
 
 @app.function(gpu="T4", volumes={VOL_PATH: vol}, timeout=6 * 60 * 60)
@@ -223,8 +244,9 @@ def train(
     lora_r: int,
     lora_alpha: int,
     use_chat_template: bool,
-) -> float:
-    """GRPO-train on the filtered problems; save the merged model to the volume."""
+) -> dict:
+    """GRPO-train on the filtered problems; save the merged model to the volume.
+    Returns the final train pass rate plus reward/loss series for the report."""
     import json
     from pathlib import Path
 
@@ -292,12 +314,15 @@ def train(
     # All-or-nothing removes that gradient; it works because filter_learnable
     # guarantees each problem's group still has reward variance.
     stats = {"batches": 0, "all_pass": 0, "total": 0}
+    reward_log: list[dict] = []  # per-batch series for the HTML report
+    training_log: list[dict] = []  # loss curve for the HTML report
     sb = make_sandbox()
 
     def code_reward(
         completions, func_prompt, tests, setup_code, **kwargs
     ) -> list[float]:
         rewards = []
+        batch_pass = 0
         for completion, p, t, setup in zip(completions, func_prompt, tests, setup_code):
             func_def = p.strip().split("\n")[-1]
             code = assemble_code(func_def, completion or "", setup)
@@ -305,7 +330,15 @@ def train(
             rewards.append(1.0 if all_passed else 0.0)
             stats["total"] += 1
             stats["all_pass"] += int(all_passed)
+            batch_pass += int(all_passed)
         stats["batches"] += 1
+        reward_log.append(
+            {
+                "batch": stats["batches"],
+                "pass_rate": round(stats["all_pass"] / stats["total"] * 100, 2),
+                "batch_rate": round(batch_pass / len(completions) * 100, 2),
+            }
+        )
         if stats["batches"] % 5 == 0:
             log.info(
                 f"[reward] batch {stats['batches']}: "
@@ -316,6 +349,12 @@ def train(
     class LogCallback(TrainerCallback):
         def on_log(self, args, state, control, logs=None, **kwargs):
             if logs and "loss" in logs:
+                training_log.append(
+                    {
+                        "step": state.global_step,
+                        "loss": round(logs["loss"], 4),
+                    }
+                )
                 log.info(
                     f"step {state.global_step}/{state.max_steps} "
                     f"epoch {logs.get('epoch', 0):.2f} loss {logs['loss']:.4f}"
@@ -360,7 +399,11 @@ def train(
     log.info(
         f"Training complete. Train all-pass rate: {pass_rate:.1f}%. Saved to {MODEL_DIR}"
     )
-    return pass_rate
+    return {
+        "pass_rate": pass_rate,
+        "reward_log": reward_log,
+        "training_log": training_log,
+    }
 
 
 @app.function(gpu="T4", volumes={VOL_PATH: vol}, timeout=60 * 60)
@@ -498,7 +541,7 @@ def main(
         + (" (cached filter result)" if info["cached"] else "")
     )
 
-    train_rate = train.remote(
+    train_res = train.remote(
         info["path"],
         model_name,
         method,
@@ -521,7 +564,7 @@ def main(
     )
 
     print(f"\n=== GRPO Code (MBPP) — {model_name} ===")
-    print(f"train all-pass rate (during RL): {train_rate:.1f}%")
+    print(f"train all-pass rate (during RL): {train_res['pass_rate']:.1f}%")
     print(
         f"held-out ({metrics['num_problems']} problems, all tests pass): "
         f"base {metrics['base_pass_rate']}% -> GRPO {metrics['grpo_pass_rate']}% "
@@ -537,9 +580,84 @@ def main(
             f"  {c['name']}: base [{mark(c['base_ok'])} {c['base_passed']}] "
             f"grpo [{mark(c['grpo_ok'])} {c['grpo_passed']}]"
         )
-    print(
-        "\nNote: at 0.5B with ~100 problems this plateaus — training pass rate"
-        "\nclimbs while held-out gains stay modest. The lesson here is the"
-        "\nmechanics (sandboxed verification, learnability filter, binary reward);"
-        "\ngenuinely better code needs a 7B+ base and thousands of problems."
+    caveat = (
+        "At 0.5B with ~100 problems this plateaus — training pass rate climbs "
+        "while held-out gains stay modest. The lesson here is the mechanics "
+        "(sandboxed verification, learnability filter, binary reward); genuinely "
+        "better code needs a 7B+ base and thousands of problems."
     )
+    print(f"\nNote: {caveat}")
+
+    # HTML report (runs locally — report.py is not shipped to the image)
+    import os
+
+    from report import cards, line_chart, stat_grid, wrap_report, write_report
+
+    body = stat_grid(
+        [
+            {"label": "Base pass rate", "value": f"{metrics['base_pass_rate']}%"},
+            {
+                "label": "GRPO pass rate",
+                "value": f"{metrics['grpo_pass_rate']}%",
+                "delta": f"{metrics['improvement']:+.1f}pp vs base",
+                "good": metrics["improvement"] >= 0,
+            },
+            {
+                "label": "Train all-pass rate (RL)",
+                "value": f"{train_res['pass_rate']:.1f}%",
+            },
+            {
+                "label": "Individual tests",
+                "value": f"{metrics['base_tests']} → {metrics['grpo_tests']}",
+            },
+            {
+                "label": "Learnable problems",
+                "value": info["kept"],
+                "delta": f"{info['impossible']} impossible · {info['trivial']} trivial dropped",
+                "good": True,
+            },
+        ]
+    )
+    body += line_chart(
+        "All-tests-pass rate during training",
+        train_res["reward_log"],
+        "batch",
+        [
+            {"key": "pass_rate", "name": "Running avg", "cls": "s1"},
+            {"key": "batch_rate", "name": "Per batch", "cls": "dim"},
+        ],
+        y_max=100,
+        suffix="%",
+        x_label="reward batch",
+    )
+    body += line_chart(
+        "Training loss",
+        train_res["training_log"],
+        "step",
+        [{"key": "loss", "name": "loss", "cls": "s1"}],
+        decimals=3,
+        x_label="step",
+    )
+    body += "<h2>Example problems (base vs GRPO)</h2>" + cards(
+        [
+            {
+                "title": c["name"],
+                "pairs": [
+                    (f"Base — {c['base_passed']} tests", c["base_ok"], c["base_code"]),
+                    (f"GRPO — {c['grpo_passed']} tests", c["grpo_ok"], c["grpo_code"]),
+                ],
+            }
+            for c in metrics["examples"]
+        ]
+    )
+    body += f'<p class="note">{caveat}</p>'
+    path = write_report(
+        "report_code.html",
+        wrap_report(
+            "GRPO Code Generation (MBPP)",
+            f"{model_name} · base vs GRPO on "
+            f"{metrics['num_problems']} held-out problems",
+            body,
+        ),
+    )
+    print(f"report: {os.path.abspath(path)}")

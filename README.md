@@ -30,7 +30,7 @@ uv run modal run app.py --model-name Qwen/Qwen2.5-1.5B-Instruct --epochs 3
 uv run modal run app.py --n-numbers 4 --max-num 12
 ```
 
-Training progress (running solve rate, loss) streams in the terminal and the Modal dashboard. The run ends with a report: base vs GRPO solve rate on held-out puzzles, the honest bucket breakdown (fixed / both ok / both failed / regressed), and example answers.
+Training progress (running solve rate, loss) streams in the terminal and the Modal dashboard. The run ends with a terminal summary plus a self-contained HTML report (`report_countdown.html`, written locally, git-ignored): stat tiles, the solve-rate curve over reward batches, response length, the honest bucket breakdown (fixed / both ok / both failed / regressed) as a chart, and example answers — the Modal-shaped stand-in for the Flyte lesson's live reports.
 
 `modal run app.py --help` lists every knob (`--beta`, `--num-generations`, `--lora-r`, ...) — same parameters as the original lesson.
 
@@ -50,6 +50,8 @@ Three stages, all on a T4:
 1. **Learnability filter** — samples the base model 4× per MBPP candidate and keeps only problems it solves *sometimes but not always* (all-pass or all-fail groups give GRPO zero gradient, and impossible problems invite `return True`-style reward hacking). The result is cached on the volume keyed by model + params; pass `--refilter` to force a fresh pass.
 2. **GRPO training** — binary reward: 1.0 only if *all* the problem's asserts pass. Generated code is untrusted, so every attempt executes in a `modal.Sandbox` with the network blocked — never in the training container.
 3. **Evaluation** — base vs GRPO all-tests-pass rate on held-out problems, plus individual test counts.
+
+The run writes `report_code.html` alongside the terminal summary: pass-rate curve, training loss, filter stats, and side-by-side code examples.
 
 Expectations (from the lesson): at 0.5B with ~100 problems the training pass rate climbs but held-out gains stay modest — this lesson teaches the mechanics (sandboxed verification, learnability filtering, binary reward); genuinely better code needs a 7B+ base and thousands of problems. For a clean measurable win, run the Countdown lesson.
 
@@ -74,7 +76,7 @@ The endpoint loads the trained model from the shared volume, verifies each answe
 | `prepare_data` task shipping a dataset dir | deterministic `make_dataset(seed=42)` regenerated in train and eval |
 | cached `download_model` task | HF cache on a `modal.Volume` (downloads once) |
 | `flyte.io.Dir` passing the model between tasks | trained model saved to the volume at `/vol/grpo_model` |
-| live HTML reports (`flyte.report`) | log lines + final terminal report |
+| live HTML reports (`flyte.report`) | streaming logs + a final self-contained HTML report (`report.py`) |
 | `serve.py` FastAPI app env + `RunOutput` mount | `@modal.fastapi_endpoint` on a class reading the volume |
 | Gradio UI | skipped — the endpoint's `/docs` page covers interactive play |
 | `union.sandbox` + bubblewrap for untrusted code | `modal.Sandbox` with `block_network=True` and per-exec timeouts |
@@ -90,4 +92,5 @@ The endpoint loads the trained model from the shared volume, verifies each answe
 | `serve.py` | Modal web endpoint: `/solve` generates and verifies |
 | `mbpp.py` | code task logic: prompt building, completion-to-script assembly, PASS/FAIL test harness |
 | `code_app.py` | Modal app `grpo-code`: learnability filter + GRPO training + eval, sandboxed execution |
-| `tests/` | checks on the verifiers/generators the rewards depend on |
+| `report.py` | stdlib-only HTML report builder (inline SVG charts, tooltips, table twins) used by both entrypoints |
+| `tests/` | checks on the verifiers/generators the rewards depend on, and the report builder |
