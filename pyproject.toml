@@ -1,0 +1,18 @@
+[project]
+name = "grpo-countdown-modal"
+version = "0.1.0"
+description = "GRPO fine-tuning on the Countdown puzzle, ported to Modal from the Union AI workshop"
+requires-python = ">=3.11"
+dependencies = [
+    "modal>=1.0",
+    "pydantic>=2.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff",
+]
